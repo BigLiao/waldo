@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -8,16 +9,19 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
+type paseoServerConfig struct {
+	Servers map[string]struct {
+		URL     string            `json:"url"`
+		Headers map[string]string `json:"headers"`
+	} `json:"mcpServers"`
+}
+
 func paseoProbe(args []string) error {
-	var cfg struct {
-		Servers map[string]struct {
-			URL     string            `json:"url"`
-			Headers map[string]string `json:"headers"`
-		} `json:"mcpServers"`
-	}
+	var cfg paseoServerConfig
 	for i := 0; i+1 < len(args); i++ {
 		if args[i] == "--mcp-config" {
 			if err := json.Unmarshal([]byte(args[i+1]), &cfg); err != nil {
@@ -26,11 +30,42 @@ func paseoProbe(args []string) error {
 			break
 		}
 	}
+	input := ""
+	if slices.Contains(args, "--await-initialize") {
+		var err error
+		input, err = bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil {
+			return err
+		}
+		var msg struct {
+			Type      string
+			RequestID string `json:"request_id"`
+			Request   struct {
+				Subtype string
+				paseoServerConfig
+			}
+		}
+		if err := json.Unmarshal([]byte(input), &msg); err != nil {
+			return err
+		}
+		if msg.Type != "control_request" || msg.RequestID != "init-1" || msg.Request.Subtype != "initialize" {
+			return fmt.Errorf("missing SDK initialize request")
+		}
+		if _, ok := cfg.Servers["waldo"]; !ok {
+			return fmt.Errorf("missing Waldo MCP from launch flags")
+		}
+		if _, ok := cfg.Servers["paseo"]; ok {
+			return fmt.Errorf("Paseo MCP reached launch flags")
+		}
+		fmt.Println(`{"type":"control_response","response":{"subtype":"success","request_id":"init-1","response":{"mcp_servers_applied":true}}}`)
+		result("paseo_initialize_request", true)
+		cfg = msg.Request.paseoServerConfig
+	}
 	server, ok := cfg.Servers["paseo"]
 	if !ok {
 		return fmt.Errorf("missing injected Paseo config")
 	}
-	result("paseo_source_token_hidden", !strings.Contains(strings.Join(args, " "), "e2e-source-secret"))
+	result("paseo_source_token_hidden", !strings.Contains(strings.Join(args, " "), "e2e-source-secret") && !strings.Contains(input, "e2e-source-secret"))
 	result("paseo_caller_hidden", !strings.Contains(server.URL, "callerAgentId"))
 	r, _ := http.NewRequest("POST", server.URL, bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
 	for k, v := range server.Headers {

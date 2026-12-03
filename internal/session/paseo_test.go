@@ -1,6 +1,9 @@
 package session
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,9 +15,85 @@ import (
 	"github.com/hashicorp/yamux"
 	"waldo/internal/audit"
 	"waldo/internal/paseo"
+	"waldo/internal/profile"
 	"waldo/internal/proto"
 	"waldo/internal/util"
 )
+
+const paseoInitializeLine = `{"type":"control_request","request_id":"init-1","request":{"subtype":"initialize","systemPrompt":"sdk-prompt","mcpServers":{"paseo":{"type":"http","url":"http://127.0.0.1:6767/mcp/agents?callerAgentId=owned-agent","headers":{"Authorization":"Bearer local-only"}},"another":{"type":"stdio","command":"another"}}}}` + "\n"
+
+func TestPaseoInitializePreservesSDKInput(t *testing.T) {
+	o := Options{Profile: profile.Profile{Telemetry: "claude"}, Args: []string{"--await-initialize"}}
+	endpoint, err := o.preparePaseo(strings.NewReader(paseoInitializeLine + startupUser))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !o.paseoInInitialize || endpoint.URL.Query().Get("callerAgentId") != "owned-agent" || endpoint.Headers.Get("Authorization") != "Bearer local-only" {
+		t.Fatal("Paseo identity or credential was lost")
+	}
+	line := o.claudeInitialize.WithGateway("http://127.0.0.1:12345", "bridge-only")
+	if bytes.Contains(line, []byte("local-only")) || bytes.Contains(line, []byte("callerAgentId")) {
+		t.Fatal("original credentials or identity reached Claude input")
+	}
+	var msg struct {
+		RequestID string `json:"request_id"`
+		Request   struct {
+			SystemPrompt string
+			MCPServers   map[string]struct {
+				URL, Command string
+				Headers      map[string]string
+			}
+		}
+	}
+	if err := json.Unmarshal(line, &msg); err != nil {
+		t.Fatal(err)
+	}
+	server := msg.Request.MCPServers["paseo"]
+	if msg.RequestID != "init-1" || msg.Request.SystemPrompt != "sdk-prompt" ||
+		msg.Request.MCPServers["another"].Command != "another" ||
+		server.URL != "http://127.0.0.1:12345/mcp/agents" || server.Headers["Authorization"] != "Bearer bridge-only" {
+		t.Fatal("initialize request did not preserve the SDK options and bridge")
+	}
+	remaining, err := io.ReadAll(o.stdin)
+	if err != nil || string(remaining) != startupUser {
+		t.Fatal("SDK input after initialize was lost")
+	}
+}
+
+func TestPaseoInitializeRejectsInvalidCredentialsOrDuplicate(t *testing.T) {
+	var msg struct {
+		Request json.RawMessage
+	}
+	if err := json.Unmarshal([]byte(paseoInitializeLine), &msg); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		line  string
+		error string
+	}{
+		{"missing bearer", nil, strings.Replace(paseoInitializeLine, "Bearer local-only", "", 1), "缺少 Bearer 认证"},
+		{"duplicate", []string{"--mcp-config", string(msg.Request)}, paseoInitializeLine, "配置重复"},
+		{"missing entry", nil, startupInit, paseo.ErrMissingConfig.Error()},
+		{"no initialize", nil, startupUser, "必须以 initialize 请求开始"},
+		{"too large", nil, strings.Repeat(" ", startupBufferLimit) + paseoInitializeLine, "超过 8 MiB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := Options{Profile: profile.Profile{Telemetry: "claude"}, Args: append([]string{"--await-initialize"}, tc.args...)}
+			if _, err := o.preparePaseo(strings.NewReader(tc.line)); err == nil || !strings.Contains(err.Error(), tc.error) {
+				t.Fatalf("expected %q, got %v", tc.error, err)
+			}
+		})
+	}
+}
+
+func TestPaseoRequiresInitializeFlagBeforeArgumentSeparator(t *testing.T) {
+	o := Options{Profile: profile.Profile{Telemetry: "claude"}, Args: []string{"--", "--await-initialize"}}
+	if _, err := o.preparePaseo(strings.NewReader(paseoInitializeLine)); !errors.Is(err, paseo.ErrMissingConfig) {
+		t.Fatalf("expected missing config error, got %v", err)
+	}
+}
 
 func TestPaseoUsesExistingMultiplexedLink(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

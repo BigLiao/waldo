@@ -43,7 +43,7 @@ Claude 的 B 侧工具计时同样由 `--observe` 开启，通过临时内联 se
 
 ## 可选 Paseo 桥接
 
-`waldo claude --paseo` 显式授权远端 agent 使用启动它的 Paseo MCP。必须由 Paseo 提供 HTTP MCP 配置、`callerAgentId` 和 Bearer 认证；缺少时启动失败，不会降级为仅投影 skills。版本和登录状态诊断命令不启动桥接。
+`waldo claude --paseo` 显式授权远端 agent 使用启动它的 Paseo MCP。Waldo 从 `--mcp-config` 或 Claude Agent SDK 的 `initialize` 请求读取 Paseo 提供的 HTTP MCP 配置、`callerAgentId` 和 Bearer 认证。缺少配置或凭据时启动失败。版本和登录状态诊断命令不启动桥接。
 
 - 本机固定转发目标为启动配置中的回环地址 `/mcp/agents`，固定调用者和认证；远端不能改成其他地址、路径、身份或任意宿主机端口。HTTP 重定向不跟随，MCP 会话 ID 只能使用当前桥接收到的值。
 - 真实 Bearer 凭据保留在本机进程内存中，不发送给远端；MCP 配置从启动审计日志中脱敏。远端入口使用独立随机认证、临时回环端口，随 Waldo 会话关闭，转发复用原 SSH 连接。

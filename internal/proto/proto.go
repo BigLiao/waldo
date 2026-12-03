@@ -171,6 +171,7 @@ type Hello struct {
 	ExecMode                string            `json:"exec_mode,omitempty"`
 	Observe                 bool              `json:"observe,omitempty"`
 	Paseo                   bool              `json:"paseo,omitempty"`
+	PaseoInInitialize       bool              `json:"paseo_in_initialize,omitempty"`
 	ReadOnlyMounts          []string          `json:"read_only_mounts,omitempty"`
 	Version                 string            `json:"version"`
 	Session                 string            `json:"session"`
@@ -189,9 +190,16 @@ type Hello struct {
 }
 
 type HelloAck struct {
-	Version string `json:"version"`
-	SkewMs  int64  `json:"skew_ms"`
-	Error   string `json:"error,omitempty"`
+	Version      string        `json:"version"`
+	SkewMs       int64         `json:"skew_ms"`
+	Error        string        `json:"error,omitempty"`
+	PaseoGateway *PaseoGateway `json:"paseo_gateway,omitempty"`
+}
+
+// PaseoGateway carries B's session-local endpoint for the Claude SDK request.
+type PaseoGateway struct {
+	URL   string `json:"url"`
+	Token string `json:"token"`
 }
 
 // Exit is the payload of an FExit frame.

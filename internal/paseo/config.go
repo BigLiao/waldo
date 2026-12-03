@@ -5,6 +5,7 @@ package paseo
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -20,6 +21,8 @@ const Placeholder = "http://127.0.0.1:1/waldo-paseo"
 
 var agentID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
 
+var ErrMissingConfig = errors.New("--paseo 需要由 Paseo 启动，并传入带 callerAgentId 和认证的 Paseo MCP 配置")
+
 type Endpoint struct {
 	URL     *url.URL
 	Headers http.Header
@@ -27,6 +30,7 @@ type Endpoint struct {
 
 // Configs rewrites only the injected 'paseo' entry. File arguments are read
 // on A and converted to inline JSON so no host configuration file is shared.
+// ErrMissingConfig still returns the resolved arguments for SDK stdin delivery.
 func Configs(args []string) ([]string, *Endpoint, error) {
 	out := append([]string(nil), args...)
 	var endpoint *Endpoint
@@ -68,41 +72,11 @@ func Configs(args []string) ([]string, *Endpoint, error) {
 			if endpoint != nil {
 				return nil, nil, fmt.Errorf("Paseo MCP 配置重复")
 			}
-			var entry struct {
-				Type    string            `json:"type"`
-				URL     string            `json:"url"`
-				Headers map[string]string `json:"headers"`
+			var err error
+			endpoint, err = parseEndpoint(raw)
+			if err != nil {
+				return nil, nil, err
 			}
-			if json.Unmarshal(raw, &entry) != nil || entry.Type != "http" {
-				return nil, nil, fmt.Errorf("Paseo MCP 必须使用 HTTP")
-			}
-			u, err := url.Parse(entry.URL)
-			if err != nil || u.Scheme != "http" || u.User != nil || u.Fragment != "" || u.Path != Path || u.RawPath != "" || u.Opaque != "" {
-				return nil, nil, fmt.Errorf("Paseo MCP 地址无效")
-			}
-			ip := net.ParseIP(u.Hostname())
-			if u.Hostname() == "localhost" {
-				ip = net.ParseIP("127.0.0.1")
-			}
-			if ip == nil || !ip.IsLoopback() || u.Port() == "" {
-				return nil, nil, fmt.Errorf("Paseo MCP 必须指向显式端口的本机回环地址")
-			}
-			q, err := url.ParseQuery(u.RawQuery)
-			if err != nil || len(q) != 1 || len(q["callerAgentId"]) != 1 || !agentID.MatchString(q.Get("callerAgentId")) {
-				return nil, nil, fmt.Errorf("Paseo MCP 缺少合法 callerAgentId")
-			}
-			u.Host = net.JoinHostPort(ip.String(), u.Port())
-			headers := make(http.Header)
-			for k, v := range entry.Headers {
-				if strings.ContainsAny(k+v, "\r\n") {
-					return nil, nil, fmt.Errorf("Paseo MCP 请求头无效")
-				}
-				headers.Set(k, v)
-			}
-			if !strings.HasPrefix(headers.Get("Authorization"), "Bearer ") || strings.TrimSpace(strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")) == "" {
-				return nil, nil, fmt.Errorf("Paseo MCP 缺少 Bearer 认证")
-			}
-			endpoint = &Endpoint{URL: u, Headers: headers}
 			// Preserve no original credential-bearing fields on B.
 			servers["paseo"], _ = json.Marshal(map[string]string{"type": "http", "url": Placeholder})
 			root["mcpServers"], _ = json.Marshal(servers)
@@ -114,9 +88,52 @@ func Configs(args []string) ([]string, *Endpoint, error) {
 		}
 	}
 	if endpoint == nil {
-		return nil, nil, fmt.Errorf("--paseo 需要由 Paseo 启动，并传入带 callerAgentId 和认证的 Paseo MCP 配置")
+		return out, nil, ErrMissingConfig
 	}
 	return out, endpoint, nil
+}
+
+func parseEndpoint(raw json.RawMessage) (*Endpoint, error) {
+	var entry struct {
+		Type    string            `json:"type"`
+		URL     string            `json:"url"`
+		Headers map[string]string `json:"headers"`
+	}
+	if json.Unmarshal(raw, &entry) != nil || entry.Type != "http" {
+		return nil, fmt.Errorf("Paseo MCP 必须使用 HTTP")
+	}
+	u, err := url.Parse(entry.URL)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Fragment != "" || u.Path != Path || u.RawPath != "" || u.Opaque != "" {
+		return nil, fmt.Errorf("Paseo MCP 地址无效")
+	}
+	ip := net.ParseIP(u.Hostname())
+	if u.Hostname() == "localhost" {
+		ip = net.ParseIP("127.0.0.1")
+	}
+	if ip == nil || !ip.IsLoopback() || u.Port() == "" {
+		return nil, fmt.Errorf("Paseo MCP 必须指向显式端口的本机回环地址")
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(q) != 1 || len(q["callerAgentId"]) != 1 || !agentID.MatchString(q.Get("callerAgentId")) {
+		return nil, fmt.Errorf("Paseo MCP 缺少合法 callerAgentId")
+	}
+	u.Host = net.JoinHostPort(ip.String(), u.Port())
+	headers := make(http.Header)
+	for k, v := range entry.Headers {
+		if strings.ContainsAny(k+v, "\r\n") {
+			return nil, fmt.Errorf("Paseo MCP 请求头无效")
+		}
+		headers.Set(k, v)
+	}
+	if !strings.HasPrefix(headers.Get("Authorization"), "Bearer ") || strings.TrimSpace(strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")) == "" {
+		return nil, fmt.Errorf("Paseo MCP 缺少 Bearer 认证")
+	}
+	return &Endpoint{URL: u, Headers: headers}, nil
+}
+
+func gatewayConfig(address, token string) json.RawMessage {
+	data, _ := json.Marshal(map[string]any{"type": "http", "url": address + Path, "headers": map[string]string{"Authorization": "Bearer " + token}})
+	return data
 }
 
 // RemoteConfig replaces the credential-free placeholder after B allocates
@@ -146,7 +163,7 @@ func RemoteConfig(args []string, address, token string) ([]string, error) {
 		if json.Unmarshal(servers["paseo"], &entry) != nil || entry.URL != Placeholder {
 			continue
 		}
-		servers["paseo"], _ = json.Marshal(map[string]any{"type": "http", "url": address + Path, "headers": map[string]string{"Authorization": "Bearer " + token}})
+		servers["paseo"] = gatewayConfig(address, token)
 		root["mcpServers"], _ = json.Marshal(servers)
 		data, _ := json.Marshal(root)
 		out[i] = string(data)

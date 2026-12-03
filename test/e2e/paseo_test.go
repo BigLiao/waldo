@@ -13,11 +13,12 @@ import (
 
 func TestPaseoBridgeAndReadOnlySkills(t *testing.T) {
 	for _, mode := range []string{"host", "remote"} {
-		t.Run(mode, func(t *testing.T) { testPaseoBridgeAndReadOnlySkills(t, mode) })
+		t.Run(mode, func(t *testing.T) { testPaseoBridgeAndReadOnlySkills(t, mode, false) })
 	}
+	t.Run("initialize", func(t *testing.T) { testPaseoBridgeAndReadOnlySkills(t, "host-mcp", true) })
 }
 
-func testPaseoBridgeAndReadOnlySkills(t *testing.T, mode string) {
+func testPaseoBridgeAndReadOnlySkills(t *testing.T, mode string, initialize bool) {
 	e, agent := setup(t)
 	home := filepath.Join(e.Root, "home")
 	for _, name := range []string{"paseo", "unrelated"} {
@@ -38,13 +39,26 @@ func testPaseoBridgeAndReadOnlySkills(t *testing.T, mode string) {
 	defer upstream.Close()
 	cfg, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"paseo": map[string]any{"type": "http", "url": upstream.URL + "/mcp/agents?callerAgentId=e2e-agent", "headers": map[string]string{"Authorization": "Bearer e2e-source-secret"}}}})
 	e.WriteConfig("[execution]\nmode=" + strconvQuote(mode) + "\n[agent.claude]\nbin = " + strconvQuote(agent) + "\nstate = []\nshared = []\n")
-	cmd := e.Cmd("claude", "--local-sandbox", "--paseo", "paseo", "--mcp-config", string(cfg))
+	args := []string{"claude", "--local-sandbox", "--paseo", "paseo"}
+	if initialize {
+		args = append(args, "--await-initialize", "--input-format", "stream-json", "--output-format", "stream-json", "--permission-prompt-tool", "stdio")
+	} else {
+		args = append(args, "--mcp-config", string(cfg))
+	}
+	cmd := e.Cmd(args...)
+	if initialize {
+		init := `{"type":"control_request","request_id":"init-1","request":{"subtype":"initialize",` + string(cfg[1:]) + "}\n"
+		cmd.Stdin = strings.NewReader(init)
+	}
 	cmd.Env = append(cmd.Env, "HOME="+home)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Paseo probe: %v\n%s", err, out)
 	}
 	r := parseResults(string(out))
+	if initialize && r["paseo_initialize_request"] != "true" {
+		t.Errorf("missing SDK initialize request\n%s", out)
+	}
 	for _, k := range []string{"paseo_source_token_hidden", "paseo_caller_hidden", "paseo_skill_read", "paseo_skill_readonly", "paseo_skill_support", "paseo_unrelated_hidden", "paseo_skill_shell_readonly"} {
 		if r[k] != "true" {
 			t.Errorf("%s = %q\n%s", k, r[k], out)

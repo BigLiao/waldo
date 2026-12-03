@@ -174,6 +174,9 @@ func (h *host) runOn(rw io.ReadWriteCloser, cfg *yamux.Config) (int, error) {
 		proto.WriteMsg(ctl, ack)
 		return 1, err
 	}
+	if h.hello.PaseoInInitialize && h.paseoGateway != nil {
+		ack.PaseoGateway = &proto.PaseoGateway{URL: h.paseoGateway.URL, Token: h.paseoGateway.Token}
+	}
 	if err := proto.WriteMsg(ctl, ack); err != nil {
 		return 1, err
 	}
@@ -276,9 +279,11 @@ func (h *host) prepare() (*exec.Cmd, error) {
 		if err != nil {
 			return nil, err
 		}
-		h.hello.Argv, err = paseo.RemoteConfig(h.hello.Argv, h.paseoGateway.URL, h.paseoGateway.Token)
-		if err != nil {
-			return nil, err
+		if !h.hello.PaseoInInitialize {
+			h.hello.Argv, err = paseo.RemoteConfig(h.hello.Argv, h.paseoGateway.URL, h.paseoGateway.Token)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	h.startModelObservation()

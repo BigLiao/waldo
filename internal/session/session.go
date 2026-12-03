@@ -34,20 +34,23 @@ import (
 
 // Options for one agent session.
 type Options struct {
-	LocalSandbox    *bool  // nil inherits global/project configuration
-	ExecMode        string // empty inherits global/project configuration
-	Observe         *bool  // nil inherits global/project configuration
-	Paseo           bool
-	paseoBroker     *paseo.Broker
-	startup         *startupStream
-	readOnlyMounts  []string
-	Config          *config.Config
-	Profile         profile.Profile
-	Args            []string
-	Host            string // overrides Config.Host
-	Remote          string // empty selects Config.DefaultRemote, then legacy Host
-	route           *sessionRoute
-	connectionState func(string)
+	LocalSandbox      *bool  // nil inherits global/project configuration
+	ExecMode          string // empty inherits global/project configuration
+	Observe           *bool  // nil inherits global/project configuration
+	Paseo             bool
+	paseoBroker       *paseo.Broker
+	paseoInInitialize bool
+	claudeInitialize  *paseo.InitializeRequest
+	stdin             io.Reader
+	startup           *startupStream
+	readOnlyMounts    []string
+	Config            *config.Config
+	Profile           profile.Profile
+	Args              []string
+	Host              string // overrides Config.Host
+	Remote            string // empty selects Config.DefaultRemote, then legacy Host
+	route             *sessionRoute
+	connectionState   func(string)
 }
 
 func warnf(format string, a ...any) { fmt.Fprintf(os.Stderr, "waldo: "+format+"\n", a...) }
@@ -145,8 +148,11 @@ func Run(o Options) int {
 		// Discovery commands never open an interactive agent and have no
 		// caller identity. Keep provider version/auth diagnostics operational.
 		if !probe {
-			var endpoint *paseo.Endpoint
-			o.Args, endpoint, err = paseo.Configs(o.Args)
+			var stdin io.Reader
+			if !term.IsTerminal(0) {
+				stdin = os.Stdin
+			}
+			endpoint, err := o.preparePaseo(stdin)
 			if err != nil {
 				warnf("%v", err)
 				return 2
@@ -218,6 +224,10 @@ func Run(o Options) int {
 	}
 	o.ExecMode = pol.ExecMode
 	if o.ExecMode != proto.ExecHost {
+		if o.claudeInitialize != nil && o.claudeInitialize.HasServer(hostbash.ServerName) {
+			warnf("MCP 名称 %s 保留给 Waldo", hostbash.ServerName)
+			return 2
+		}
 		args := append(append([]string(nil), o.Profile.Args...), o.Args...)
 		o.Args, err = hostbash.Configs(args)
 		if err != nil {
@@ -403,11 +413,13 @@ func runRemote(o Options, host string, sb *Sandbox, id, cwd, project string, mou
 
 	interactive := term.IsTerminal(0) && term.IsTerminal(1)
 	hello := proto.Hello{
-		ExportSources: sb.ExportSources(),
-		ExecMode:      o.ExecMode,
-		Observe:       sb.Observe,
-		Paseo:         o.paseoBroker != nil, ReadOnlyMounts: o.readOnlyMounts,
-		Version: proto.FullVersion(), Session: id, Profile: o.Profile.Wire(), Argv: o.Args,
+		ExportSources:     sb.ExportSources(),
+		ExecMode:          o.ExecMode,
+		Observe:           sb.Observe,
+		Paseo:             o.paseoBroker != nil,
+		PaseoInInitialize: o.paseoInInitialize,
+		ReadOnlyMounts:    o.readOnlyMounts,
+		Version:           proto.FullVersion(), Session: id, Profile: o.Profile.Wire(), Argv: o.Args,
 		Cwd: cwd, Project: project, Mounts: mounts, Facts: factsForRemote(sb.Facts, o.ExecMode, wsl.IsWSL2()), Interactive: interactive,
 		TimeUnixMs:              time.Now().UnixMilli(),
 		MetadataCacheTTLSeconds: int64(sb.MetadataCacheTTL / time.Second),
@@ -435,6 +447,15 @@ func runRemote(o Options, host string, sb *Sandbox, id, cwd, project string, mou
 	if ack.Error != "" {
 		warnf("B: %s", termfilter.Sanitize(ack.Error))
 		return 1
+	}
+	if o.paseoInInitialize {
+		gateway := ack.PaseoGateway
+		if gateway == nil || gateway.URL == "" || gateway.Token == "" {
+			warnf("B 未提供 Paseo MCP 桥接地址和会话凭据")
+			return 1
+		}
+		line := o.claudeInitialize.WithGateway(gateway.URL, gateway.Token)
+		o.stdin = io.MultiReader(bytes.NewReader(line), o.stdin)
 	}
 	if skew := ack.SkewMs; skew > 2000 || skew < -2000 {
 		warnf("A 与 B 的时钟相差约 %.1f 秒，Agent 可能误报“文件已被修改”，建议两端启用 NTP", float64(skew)/1000)
@@ -464,6 +485,7 @@ func runRemote(o Options, host string, sb *Sandbox, id, cwd, project string, mou
 			})
 		},
 		startup: o.startup,
+		stdin:   o.stdin,
 		route:   o.route.observer(append(append([]string(nil), o.Profile.Args...), o.Args...)),
 	})
 	if conn.ReconnectExpired() {
@@ -572,6 +594,7 @@ func relayAgentIO(st io.ReadWriteCloser, interactive bool) int {
 // its state without disturbing the agent's full-screen UI.
 type relayReconnect struct {
 	startup *startupStream
+	stdin   io.Reader
 	route   *routeObserver
 	cancel  func() bool
 	watch   func(func(up bool)) func()
@@ -584,8 +607,12 @@ func relayAgentIOCancelable(st io.ReadWriteCloser, interactive bool, rc *relayRe
 	}
 	fw := proto.NewFrameWriter(st)
 	var startup *startupStream
+	var stdin io.Reader = os.Stdin
 	if rc != nil {
 		startup = rc.startup
+		if rc.stdin != nil {
+			stdin = rc.stdin
+		}
 	}
 	if startup != nil {
 		startup.attach(fw.Write)
@@ -634,7 +661,7 @@ func relayAgentIOCancelable(st io.ReadWriteCloser, interactive bool, rc *relayRe
 		go func() {
 			buf := make([]byte, 32<<10)
 			for {
-				n, err := os.Stdin.Read(buf)
+				n, err := stdin.Read(buf)
 				if n > 0 && bytes.IndexByte(buf[:n], 3) >= 0 && cancelReconnect != nil && cancelReconnect() {
 					return
 				}
