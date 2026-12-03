@@ -28,7 +28,7 @@ func helpRequest(args []string) ([]string, bool) {
 		}
 	}
 	switch args[0] {
-	case "setup", "doctor", "sessions", "ports", "log", "run", "allow", "link":
+	case "setup", "doctor", "sessions", "ports", "log", "run", "allow", "link", "update":
 		if len(args) == 2 && isFlag(args[1]) {
 			return args[:1], true
 		}
@@ -47,6 +47,10 @@ ls 不连接 SSH。status 使用非交互 SSH，不安装或升级程序，不�
 `
 
 var commandHelp = map[string]string{
+	"update": `用法: waldo update
+从 GitHub Releases 检查更新的稳定版，校验后更新当前安装目录中的 Waldo 和 Linux 配套程序。
+已运行的会话继续使用原版本，新会话连接远端时自动部署匹配版本。
+`,
 	"remote": remoteHelp,
 	"remote ls": `用法: waldo remote ls [--json]
 别名: waldo remote list

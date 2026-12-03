@@ -42,6 +42,7 @@ const usage = `waldo — Agent 跑在你的服务器上，项目工具可在本�
   waldo ports [--remote <名称>] [--json]      查看当前转发的端口
   waldo log [--remote <名称>] [-n N] [-f]     查看本机审计日志
   waldo link [--remove] <agent>               在 PATH 前放一个 <agent> → waldo <agent> 的包装
+  waldo update                               更新本机 Waldo 和 Linux 配套程序
   waldo version
   waldo help [命令 [子命令]]                 分级帮助，例如 waldo help remote status
 
@@ -75,6 +76,9 @@ func Main(args []string) int {
 	}
 	if topic, ok := helpRequest(args); ok {
 		return showHelp(topic, os.Stdout)
+	}
+	if len(args) > 0 && args[0] == "update" && opts == (wrapperOptions{}) {
+		return update(args[1:])
 	}
 	cfg, code := loadConfig()
 	if cfg == nil {

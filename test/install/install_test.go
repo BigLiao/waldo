@@ -98,7 +98,11 @@ func (f fixture) checksums(t *testing.T) {
 
 func (f fixture) run(t *testing.T, env []string, args ...string) (string, error) {
 	t.Helper()
-	cmd := exec.Command("/bin/sh", append([]string{f.script}, args...)...)
+	return f.runCommand(t, exec.Command("/bin/sh", append([]string{f.script}, args...)...), env)
+}
+
+func (f fixture) runCommand(t *testing.T, cmd *exec.Cmd, env []string) (string, error) {
+	t.Helper()
 	cmd.Env = append(os.Environ(),
 		"PATH="+f.tools+":"+os.Getenv("PATH"), "TMPDIR="+f.tmp,
 		"WALDO_VERSION=latest", "WALDO_INSTALL_DIR="+f.bin,
@@ -333,5 +337,97 @@ func TestInstallMacKeepsBothLinuxCompanions(t *testing.T) {
 				t.Fatal("downloaded unnecessary Mac architecture")
 			}
 		})
+	}
+}
+
+func TestUpdateKeepsSameOrNewerVersion(t *testing.T) {
+	for _, version := range []string{"1.2.3+local-fix", "1.10.0+newer"} {
+		t.Run(version, func(t *testing.T) {
+			f := newFixture(t)
+			path := filepath.Join(f.bin, "waldo")
+			original := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' '%s'\n", version)
+			write(t, path, original, 0o755)
+			output, err := f.run(t, nil, "--update-path", path)
+			if err != nil || !strings.Contains(output, "无需更新") {
+				t.Fatalf("update: %v\n%s", err, output)
+			}
+			downloads, _ := os.ReadFile(filepath.Join(f.root, "downloads"))
+			if strings.TrimSpace(string(downloads)) != "https://github.com/BigLiao/waldo/releases/latest" {
+				t.Fatalf("unexpected asset downloads: %s", downloads)
+			}
+			installed, _ := os.ReadFile(path)
+			if string(installed) != original {
+				t.Fatal("update replaced the current build")
+			}
+		})
+	}
+}
+
+func TestUpdateRollsBackCompanionsIfLauncherCannotBeReplaced(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.bin, "waldo")
+	// The stable release should upgrade this prerelease. Fail only the final
+	// rename so the installer has to undo the companion changes.
+	launcher := "#!/bin/sh\nprintf '1.2.3-rc.1+previous\\n'\n"
+	write(t, path, launcher, 0o755)
+	previous := filepath.Join(f.bin, "waldo-linux-amd64")
+	write(t, previous, "previous-amd64", 0o755)
+	mv, err := exec.LookPath("mv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(f.tools, "mv"), `#!/bin/sh
+for destination do :; done
+[ "$destination" != "$WALDO_INSTALL_DIR/waldo" ] || exit 1
+exec "$INSTALL_TEST_MV" "$@"
+`, 0o755)
+	output, err := f.run(t, []string{"INSTALL_TEST_MV=" + mv}, "--update-path", path)
+	if err == nil || !strings.Contains(output, "无法替换: "+path) {
+		t.Fatalf("unexpected update outcome: %v\n%s", err, output)
+	}
+	for file, want := range map[string]string{path: launcher, previous: "previous-amd64"} {
+		got, err := os.ReadFile(file)
+		if err != nil || string(got) != want {
+			t.Fatalf("could not restore %s: %q %v", file, got, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.bin, "waldo-linux-arm64")); !os.IsNotExist(err) {
+		t.Fatalf("new companion survived rollback: %v", err)
+	}
+}
+
+func TestUpdateCommandUsesInstalledExecutableWithoutConfig(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.bin, "waldo-custom")
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", path, "./cmd/waldo")
+	build.Dir = "../.."
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build updater: %v\n%s", err, out)
+	}
+	link := filepath.Join(f.tools, "waldo")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(f.root, "config.toml"), "invalid [", 0o600)
+	output, err := f.runCommand(t, exec.Command(link, "update"), []string{"WALDO_CONFIG_DIR=" + f.root})
+	if err != nil || !strings.Contains(output, "已更新") {
+		t.Fatalf("update: %v\n%s", err, output)
+	}
+	if target, err := os.Readlink(link); err != nil || target != path {
+		t.Fatalf("launcher link changed: %s %v", target, err)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		name := "waldo-linux-" + arch
+		want, _ := os.ReadFile(filepath.Join(f.assets, name))
+		got, err := os.ReadFile(filepath.Join(f.bin, name))
+		if err != nil || string(got) != string(want) {
+			t.Fatalf("wrong companion %s: %v", name, err)
+		}
+		if arch == "amd64" {
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != string(want) {
+				t.Fatalf("running file was not updated: %v", err)
+			}
+		}
 	}
 }

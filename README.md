@@ -36,6 +36,8 @@ curl -fsSL https://raw.githubusercontent.com/BigLiao/waldo/master/install.sh | s
 
 脚本会自动识别本机系统与架构（Linux / macOS 的 `amd64` / `arm64`），下载本机程序以及配套的 Linux 服务端程序，校验 SHA256 后原子安装到本机 `~/.local/bin`（不会改动已有配置或 shell 启动文件）。
 
+后续运行 `waldo update` 检查并安装更新的稳定版。更新会校验本机程序和 Linux 配套程序，然后替换当前安装目录中的文件。同版本的本地构建会保留。下一次会话连接时会自动部署匹配的远端版本。
+
 > **提示**：如果 `~/.local/bin` 还不在本机 `PATH` 中，按脚本输出把它加进 `~/.bashrc` 或 `~/.zshrc`：
 >
 > ```sh
